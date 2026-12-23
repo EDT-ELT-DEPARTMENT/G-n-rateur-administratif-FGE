@@ -770,10 +770,11 @@ if role == "Déposer une demande":
 
         if selected_source_idx == ALL_SOURCE_REQUESTERS:
             st.markdown("### 📚 Préparer les demandes de tous les demandeurs")
-            st.warning(
-                "Le fichier source ne contient pas de colonne Département. Pour éviter d'envoyer une demande au mauvais chef, "
-                "attribuez un département à chaque personne dans le tableau. Cette opération crée des demandes **en attente** ; "
-                "le chef devra compléter et valider les informations administratives avant l'émission officielle."
+            st.info(
+                "Pour la préparation groupée, le département **Électrotechnique** est attribué par défaut à tous les demandeurs. "
+                "Vous pouvez modifier individuellement le département dans le tableau si nécessaire. "
+                "Cette opération crée des demandes **en attente** ; le chef devra compléter et valider les informations "
+                "administratives avant l'émission officielle."
             )
             admin_pwd_configured = get_setting("ADMIN_PASSWORD")
             if not admin_pwd_configured:
@@ -781,10 +782,10 @@ if role == "Déposer une demande":
             batch_df = pd.DataFrame({
                 "Ligne source": [int(person.get("source_row", i + 2)) for i, person in enumerate(source_people)],
                 "Demandeur": [person.get("full_name_fr", "") for person in source_people],
-                "Département": [
-                    _department_from_source(person.get("source_department", "")) or "— Choisir —"
-                    for person in source_people
-                ],
+                # En préparation groupée, Électrotechnique est le département
+                # proposé par défaut pour chaque demandeur. Le tableau reste
+                # modifiable afin de corriger les cas particuliers.
+                "Département": ["Electrotechnique" for _ in source_people],
             })
             department_choices = ["— Choisir —"] + list(DEPARTEMENTS.keys())
             with st.form("form_demandes_groupes_source", clear_on_submit=False):
