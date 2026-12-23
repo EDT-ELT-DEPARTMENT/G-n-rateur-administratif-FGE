@@ -210,6 +210,7 @@ def _load_source_people(file_bytes: bytes) -> list[dict]:
             "type_enseignement": _source_value(row.get(cols["teaching_type"], "")) if cols["teaching_type"] else "",
             "dernier_diplome": _source_value(row.get(cols["degree"], "")) if cols["degree"] else "",
             "source_department": dept,
+            "source_departments": _departments_from_source(dept),
         })
     return result
 
@@ -433,6 +434,84 @@ def _department_from_source(value: str) -> str | None:
         if key in {_norm_source_header(candidate) for candidate in candidates}:
             return department
     return None
+
+
+def _departments_from_source(value: object) -> list[str]:
+    """Extrait un ou plusieurs départements d'une cellule Excel."""
+    raw = _source_value(value)
+    if not raw:
+        return []
+    # Les cellules peuvent contenir plusieurs départements séparés par virgule,
+    # point-virgule, barre oblique, retour à la ligne ou « et ».
+    parts = re.split(r"[,;|/\\n]+|\\s+et\\s+", raw, flags=re.IGNORECASE)
+    found = []
+    for part in parts:
+        department = _department_from_source(part.strip())
+        if department and department not in found:
+            found.append(department)
+    # Cas d'une cellule contenant des libellés concaténés avec du texte annexe.
+    if not found:
+        normalized = _norm_source_header(raw)
+        for department, aliases in {
+            "Electrotechnique": ["electrotechnique", "elt"],
+            "Automatique": ["automatique", "auto"],
+            "Electronique": ["electronique", "eln"],
+            "Télécommunications": ["telecommunications", "telecommunication", "telecom", "tlc"],
+        }.items():
+            if any(re.search(rf"\\b{re.escape(_norm_source_header(alias))}\\b", normalized) for alias in aliases):
+                found.append(department)
+    return found
+
+
+def _name_match_key(value: object) -> str:
+    """Clé insensible à l'ordre, aux accents et aux séparateurs pour rapprocher les noms."""
+    normalized = _norm_source_header(value)
+    tokens = [token for token in normalized.split() if token]
+    return " ".join(sorted(tokens))
+
+
+def _match_person_sessions(full_name: str, all_sessions: list[dict]) -> tuple[list[dict], list[str], str]:
+    """Rapproche Nom/Prénom source et Enseignants EDT, y compris si l'ordre diffère."""
+    sessions, names, mode = match_teacher_sessions(full_name, all_sessions)
+    if sessions:
+        return sessions, names, mode
+
+    target = _name_match_key(full_name)
+    if not target:
+        return [], [], "aucun"
+
+    # Comparaison exacte des ensembles de mots : évite d'associer un homonyme
+    # sur une simple ressemblance partielle.
+    exact_names = []
+    for session in all_sessions:
+        raw = _source_value(session.get("Enseignants", ""))
+        for candidate in re.split(r"\\s*(?:;|\\||/|\\n| et )\\s*", raw, flags=re.IGNORECASE):
+            candidate = candidate.strip()
+            if candidate and _name_match_key(candidate) == target and candidate not in exact_names:
+                exact_names.append(candidate)
+    if not exact_names:
+        return [], [], "aucun"
+
+    exact_keys = {_name_match_key(n) for n in exact_names}
+    matched_sessions = []
+    for session in all_sessions:
+        raw = _source_value(session.get("Enseignants", ""))
+        if any(_name_match_key(candidate) in exact_keys for candidate in
+               re.split(r"\\s*(?:;|\\||/|\\n| et )\\s*", raw, flags=re.IGNORECASE) if candidate.strip()):
+            matched_sessions.append(session)
+    return matched_sessions, exact_names, "exact_nom_prenom"
+
+
+def _person_department_candidates(person: dict, sessions: list[dict]) -> list[str]:
+    declared = person.get("source_departments") or _departments_from_source(person.get("source_department", ""))
+    from_edt = [
+        department for department in (
+            _department_from_source(session.get("Département", "")) for session in sessions
+        ) if department
+    ]
+    # Le fichier personnel et l'EDT sont deux sources complémentaires.
+    # On conserve tous les départements déclarés et ceux effectivement trouvés dans l'EDT.
+    return list(dict.fromkeys([*declared, *from_edt]))
 
 
 def _chef_par_defaut(department: str) -> tuple[str, str]:
@@ -844,7 +923,7 @@ if role == "Déposer une demande":
         if edt_bytes:
             try:
                 edt_all_sessions = _load_edt_cached(edt_bytes)
-                edt_sessions, edt_matched_teachers, edt_match_mode = match_teacher_sessions(selected_person.get("full_name_fr", ""), edt_all_sessions)
+                edt_sessions, edt_matched_teachers, edt_match_mode = _match_person_sessions(selected_person.get("full_name_fr", ""), edt_all_sessions)
             except Exception as exc:
                 st.error(f"Impossible de lire le fichier EDT : {exc}")
 
@@ -881,7 +960,7 @@ if role == "Déposer une demande":
         )
         st.markdown("### 📅 Emploi du temps individuel extrait du fichier EDT_Edition.xlsx")
         if edt_sessions:
-            match_note = "correspondance automatique" if edt_match_mode == "exact" else ("correspondance approximative à vérifier" if edt_match_mode == "approximatif" else "association manuelle")
+            match_note = "correspondance automatique" if edt_match_mode in {"exact", "exact_nom_prenom"} else ("correspondance approximative à vérifier" if edt_match_mode == "approximatif" else "association manuelle")
             st.success(f"{len(edt_sessions)} séance(s) trouvée(s) · Enseignant(s) EDT : {', '.join(edt_matched_teachers)} · {match_note}.")
             if edt_match_mode == "approximatif":
                 st.warning("Le nom a été rapproché par similarité. Vérifiez que les séances appartiennent bien au demandeur avant de transmettre la demande.")
@@ -906,15 +985,20 @@ if role == "Déposer une demande":
         else:
             st.warning("Aucune séance n'a été trouvée dans EDT_Edition.xlsx pour ce nom. Les matières du formulaire source restent disponibles comme solution de repli ; vérifiez le nom ou utilisez l'association manuelle ci-dessus.")
 
-        source_department = _department_from_source(selected_person.get("source_department", ""))
         department_options = list(DEPARTEMENTS.keys())
-        if source_department:
-            department_options_ui = department_options
-            department_default_index = department_options.index(source_department)
+        department_candidates = _person_department_candidates(selected_person, edt_sessions)
+        if len(department_candidates) == 1:
+            department_options_ui = department_candidates
+            department_default_index = 0
+            st.success(f"Département déterminé automatiquement : **{department_candidates[0]}** (colonne Département recoupée avec l'EDT).")
+        elif len(department_candidates) > 1:
+            department_options_ui = department_candidates
+            department_default_index = 0
+            st.warning("Plusieurs départements sont associés à cet enseignant. Sélectionnez celui concerné par cette attestation ; la liste est limitée aux départements trouvés dans les deux fichiers.")
         else:
             department_options_ui = ["— Choisir le département —"] + department_options
             department_default_index = 0
-            st.caption("Le classeur source ne contient pas de colonne Département : choisissez manuellement le département concerné. Aucun département n'est présélectionné.")
+            st.warning("Aucun département n'a pu être rapproché de façon fiable. Vérifiez le nom/prénom dans l'EDT ou sélectionnez le département manuellement.")
 
         with st.form("form_depot_demande_attestation", clear_on_submit=False):
             department_req = st.selectbox("Département concerné *", department_options_ui, index=department_default_index)
@@ -1002,7 +1086,7 @@ if role == "Déposer une demande":
 
     with st.expander("🔎 À propos des données préremplies"):
         st.markdown(
-            "Les coordonnées sont reprises du classeur source. Le champ département est choisi manuellement, car il n'existe pas dans le fichier transmis. "
+            "Les coordonnées et le ou les départements sont repris du classeur source, puis recoupés avec le nom/prénom et la colonne Département de EDT_Edition.xlsx. "
             "Les matières du semestre 1, le type d'enseignement et le dernier diplôme seront transmis au chef comme informations de référence. "
             "Le dépôt de la demande ne génère pas encore de numéro officiel."
         )
@@ -1133,34 +1217,31 @@ else:
                         source_row_no = int(person.get("source_row", 0))
                     except (TypeError, ValueError):
                         continue
-                    sessions, matched_names, match_mode = match_teacher_sessions(person.get("full_name_fr", ""), batch_edt_sessions)
+                    sessions, matched_names, match_mode = _match_person_sessions(person.get("full_name_fr", ""), batch_edt_sessions)
                     session_departments = sorted({
                         mapped for mapped in (_department_from_source(s.get("Département", "")) for s in sessions) if mapped
                     })
-                    declared_department = _department_from_source(person.get("source_department", ""))
-                    if declared_department:
-                        suggested_department = declared_department
-                        dept_method = "Source personnel"
-                    elif len(session_departments) == 1:
-                        suggested_department = session_departments[0]
-                        dept_method = "Département EDT unique"
+                    declared_departments = person.get("source_departments") or _departments_from_source(person.get("source_department", ""))
+                    all_department_candidates = list(dict.fromkeys([*declared_departments, *session_departments]))
+                    if len(all_department_candidates) == 1:
+                        suggested_department = all_department_candidates[0]
+                        dept_method = "Source + EDT" if session_departments else "Source personnel"
+                    elif len(all_department_candidates) > 1:
+                        suggested_department = ""
+                        dept_method = "Plusieurs départements — sélection requise"
                     else:
                         suggested_department = ""
-                        dept_method = "À vérifier manuellement" if len(session_departments) > 1 else "Aucune correspondance EDT"
+                        dept_method = "Aucune correspondance fiable"
 
                     if allowed_dept is not None:
                         # Un chef de département ne peut émettre que pour des personnes affectées
                         # à son département dans la source ou ayant des séances dans ce département.
-                        if declared_department and declared_department != allowed_dept:
-                            continue
-                        if allowed_dept not in session_departments and declared_department != allowed_dept:
+                        if allowed_dept not in all_department_candidates:
                             continue
                         assigned_for_table = allowed_dept
                     elif generation_scope != "Tous les départements":
                         target_dept = generation_scope
-                        if declared_department and declared_department != target_dept:
-                            continue
-                        if not declared_department and target_dept not in session_departments:
+                        if target_dept not in all_department_candidates:
                             continue
                         assigned_for_table = target_dept
                     else:
@@ -1178,7 +1259,7 @@ else:
                         status_label = "À générer"
                     date_ok = bool(clean_date_input(person.get("date_naissance", "")) or clean_date_input(_normalize_source_date(person.get("date_naissance", ""))))
                     identity_ok = bool(person.get("nom") and person.get("prenom") and date_ok and person.get("lieu_naissance"))
-                    match_label = f"{match_mode} — {len(sessions)} séance(s)"
+                    match_label = f"{match_mode} — {len(sessions)} séance(s) · départements : {', '.join(all_department_candidates) or 'non détectés'}"
                     if match_mode == "approximatif":
                         match_label += " (à vérifier)"
                     candidate_by_row[source_row_no] = {
@@ -1187,6 +1268,7 @@ else:
                         "matched_names": matched_names,
                         "match_mode": match_mode,
                         "session_departments": session_departments,
+                        "department_candidates": all_department_candidates,
                         "suggested_department": suggested_department,
                         "department_method": dept_method,
                         "existing_records": matching_existing,
@@ -1206,7 +1288,7 @@ else:
                 elif generation_scope != "Tous les départements":
                     st.caption(f"La liste ci-dessous concerne les enseignants associés au département {generation_scope}. Les personnes sans rattachement EDT à ce département sont exclues.")
                 else:
-                    st.caption("Le fichier de coordonnées ne comporte pas de colonne Département. Les départements uniques détectés dans l'EDT sont proposés automatiquement ; pour les cas ambigus ou sans séance, attribuez le département dans la colonne avant de générer.")
+                    st.caption("Les départements sont lus depuis la colonne Département du fichier de coordonnées et recoupés avec la colonne Département de EDT_Edition.xlsx. Si une personne relève de plusieurs départements, choisissez le département de l'attestation dans le tableau ; aucune attribution ambiguë n'est envoyée automatiquement.")
 
                 if candidate_rows:
                     batch_table = pd.DataFrame(candidate_rows)
